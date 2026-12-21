@@ -18,6 +18,7 @@ PikPak 改版時可能失效。
 from __future__ import annotations
 
 import asyncio
+import base64
 import email.utils
 import functools
 import hashlib
@@ -31,6 +32,7 @@ import sys
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -41,7 +43,7 @@ from mcp.types import ToolAnnotations
 from pikpakapi import PikPakApi
 from pikpakapi.PikpakException import PikpakException
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # stdio 傳輸用 stdout 交換訊息，日誌一律寫到 stderr
 logging.basicConfig(stream=sys.stderr, level=os.environ.get("PIKPAK_LOG_LEVEL", "WARNING"))
@@ -66,10 +68,11 @@ mcp = MCPServer(
         "preview, and only after they agree call again with that plan_id to apply it.\n"
         "Never trash files or create share links without the user's explicit confirmation in chat. "
         "Start a cleanup with pikpak_folder_overview to see what is there.\n"
+        "If a tool reports a login or setup problem, call pikpak_status and relay its next_steps to the user.\n"
         "WebDAV tools: pikpak_upload / pikpak_download move files between this computer and PikPak "
         "(local paths must be absolute); pikpak_mount maps PikPak as a drive; pikpak_stream gives player URLs. "
         "Ask before pikpak_mount with execute=true. If only WebDAV is configured, listing, renaming, moving and "
-        "copying still work but API-only tools (quota, offline download, share, search) report that they need the main account."
+        "copying still work but API-only tools (quota, offline download, share, search) report that they need PIKPAK_TOKEN or the main account."
     ),
 )
 
@@ -132,11 +135,79 @@ def _new_client(username: str, password: str, session: dict[str, Any] | None) ->
     return client
 
 
+def _jwt_claims(token: str) -> dict[str, Any]:
+    """讀 JWT 的 payload（不驗簽，只拿 sub / exp / scope 來顯示和檢查）。"""
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part))
+    except (IndexError, ValueError):
+        return {}
+
+
+def _token_expiry(claims: dict[str, Any]) -> str | None:
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)):
+        return None
+    return datetime.fromtimestamp(exp, timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+class TokenPikPakApi(PikPakApi):
+    """用 PikPak 網頁「個人訪問令牌」登入：不需要帳號密碼，Google／Apple 登入的帳號也能用。"""
+
+    def __init__(self, token: str, httpx_client_args: dict[str, Any] | None = None) -> None:
+        fake = base64.b64encode(json.dumps({"access_token": token, "refresh_token": "-"}).encode()).decode()
+        super().__init__(
+            encoded_token=fake,
+            device_id=hashlib.md5(token.encode()).hexdigest(),
+            httpx_client_args=httpx_client_args,
+            request_max_retries=2,
+            request_initial_backoff=1.0,
+        )
+        self.claims = _jwt_claims(token)
+        self.user_id = self.claims.get("sub")
+
+    async def refresh_access_token(self) -> None:
+        # 個人訪問令牌不能刷新；PikPak 回 401 時直接講清楚
+        raise PikpakException(
+            "PikPak 拒絕了個人訪問令牌（可能已過期、被撤銷，或權限不足）。"
+            "請到 PikPak 網頁「已連接應用 → 個人訪問令牌」重新建立，並更新 PIKPAK_TOKEN。"
+        )
+
+    async def captcha_init(self, action: str, meta: dict | None = None) -> dict[str, Any]:
+        # 取得下載連結前要的 captcha token；令牌模式拿不到也照樣試著呼叫
+        try:
+            return await super().captcha_init(action, meta)
+        except Exception as e:  # noqa: BLE001
+            log.info("captcha_init 失敗，改不帶 captcha：%s", e)
+            return {}
+
+
+def _token_setting() -> str:
+    return os.environ.get("PIKPAK_TOKEN", "").strip()
+
+
+def _new_token_client(token: str) -> TokenPikPakApi:
+    claims = _jwt_claims(token)
+    if not claims:
+        raise RuntimeError("PIKPAK_TOKEN 的格式不對：請貼上 PikPak 網頁產生的完整個人訪問令牌（三段用 . 分隔的長字串）。")
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and exp < datetime.now(timezone.utc).timestamp():
+        raise RuntimeError(f"PIKPAK_TOKEN 已在 {_token_expiry(claims)} 過期，請到 PikPak 網頁重新建立個人訪問令牌。")
+    proxy = os.environ.get("PIKPAK_PROXY")
+    return TokenPikPakApi(token, {"timeout": 30, **({"proxy": proxy} if proxy else {})})
+
+
 async def get_client() -> PikPakApi:
-    """取得已登入的 client。優先用快取的 token，避免每次都重新登入（容易觸發風控）。"""
+    """取得已登入的 client。順序：個人訪問令牌 → 快取 token → 帳號密碼。"""
     global _client
     async with _client_lock:
         if _client is not None:
+            return _client
+
+        token = _token_setting()
+        if token:
+            _client = _new_token_client(token)
             return _client
 
         username = os.environ.get("PIKPAK_USERNAME", "").strip()
@@ -145,8 +216,9 @@ async def get_client() -> PikPakApi:
             if _dav_settings() is not None:
                 raise _need_api("這個功能")
             raise RuntimeError(
-                "尚未設定 PIKPAK_USERNAME / PIKPAK_PASSWORD 環境變數，請在 MCP 設定檔的 env 中填入"
-                "（或只填 PIKPAK_WEBDAV_URL / PIKPAK_WEBDAV_USERNAME / PIKPAK_WEBDAV_PASSWORD 使用 WebDAV 模式）。"
+                "尚未設定登入方式。請在 MCP 設定檔的 env 填入 PIKPAK_TOKEN（PikPak 網頁的個人訪問令牌，推薦，"
+                "Google 登入也能用），或 PIKPAK_USERNAME / PIKPAK_PASSWORD；"
+                "也可以只填 PIKPAK_WEBDAV_URL / PIKPAK_WEBDAV_USERNAME / PIKPAK_WEBDAV_PASSWORD 使用 WebDAV 模式。"
             )
 
         session = _load_session(username)
@@ -180,8 +252,12 @@ _PROPFIND_BODY = (
 CHUNK = 1024 * 1024
 
 
-def _api_configured() -> bool:
+def _password_configured() -> bool:
     return bool(os.environ.get("PIKPAK_USERNAME", "").strip() and os.environ.get("PIKPAK_PASSWORD", ""))
+
+
+def _api_configured() -> bool:
+    return bool(_token_setting()) or _password_configured()
 
 
 def _dav_settings() -> tuple[str, str, str] | None:
@@ -202,7 +278,8 @@ def _use_dav() -> bool:
 def _need_api(what: str) -> RuntimeError:
     return RuntimeError(
         f"{what}只有 PikPak API 做得到，WebDAV 不支援。請在 MCP 設定檔的 env 填入 "
-        "PIKPAK_USERNAME / PIKPAK_PASSWORD（主帳號）才能使用。"
+        "PIKPAK_TOKEN（PikPak 網頁「已連接應用 → 個人訪問令牌」，Google 登入也能用）"
+        "或 PIKPAK_USERNAME / PIKPAK_PASSWORD 才能使用。"
     )
 
 
@@ -1571,6 +1648,64 @@ async def pikpak_remove_empty_folders(path: str = "/", max_depth: int = 6, plan_
 # ---------------------------------------------------------------------------
 
 VIDEO_AUDIO = CATEGORIES["影片"] | CATEGORIES["音樂"]
+
+
+@tool(annotations=READ)
+async def pikpak_status(check: bool = True) -> dict[str, Any]:
+    """檢查連線設定：目前用哪種登入（個人訪問令牌／帳號密碼／WebDAV）、令牌何時到期、哪些功能能用。
+    設定有問題、或工具回報缺少登入時先呼叫這個。check=true 會實際連線測試。不會回傳任何密碼或令牌。
+    """
+    out: dict[str, Any] = {"version": __version__}
+    token = _token_setting()
+    if token:
+        claims = _jwt_claims(token)
+        api: dict[str, Any] = {"mode": "token", "expires": _token_expiry(claims), "scope": claims.get("scope")}
+    elif _password_configured():
+        api = {"mode": "password"}
+    else:
+        api = {"mode": None}
+    if api["mode"] and check:
+        try:
+            client = await get_client()
+            await client.file_list(size=1)
+            api["ok"] = True
+        except Exception as e:  # noqa: BLE001
+            api["ok"], api["error"] = False, str(e)
+    out["api"] = api
+
+    s = _dav_settings()
+    dav: dict[str, Any] = {"configured": s is not None}
+    if s:
+        dav["server"] = urllib.parse.urlsplit(s[0]).netloc
+        if check:
+            try:
+                await get_dav().stat("/")
+                dav["ok"] = True
+            except Exception as e:  # noqa: BLE001
+                dav["ok"], dav["error"] = False, str(e)
+    out["webdav"] = dav
+
+    api_ok = bool(api["mode"]) and api.get("ok", True)
+    dav_ok = dav["configured"] and dav.get("ok", True)
+    out["available"] = {
+        "瀏覽、搬移、複製、改名、建資料夾": api_ok or dav_ok,
+        "搜尋、總覽、找重複檔、大檔案排行、整理、批次改名": api_ok,
+        "空間、離線下載、分享、星號、垃圾桶": api_ok,
+        "下載到電腦": api_ok or dav_ok,
+        "上傳、掛載磁碟機、播放清單": dav_ok,
+    }
+    hints = []
+    if not api["mode"]:
+        hints.append("要用搜尋、整理、離線下載等功能：到 PikPak 網頁「已連接應用 → 個人訪問令牌」建立令牌，填進 PIKPAK_TOKEN。")
+    elif api.get("ok") is False:
+        hints.append("API 登入失敗，請看 api.error；令牌類問題請重新建立個人訪問令牌。")
+    if not dav["configured"]:
+        hints.append("要上傳、掛載或播放清單：在 PikPak 開啟 WebDAV，把網址與帳密填進 PIKPAK_WEBDAV_URL / USERNAME / PASSWORD。")
+    elif dav.get("ok") is False:
+        hints.append("WebDAV 連線失敗，請看 webdav.error，確認網址與 WebDAV 帳密。")
+    if hints:
+        out["next_steps"] = hints
+    return out
 
 
 async def _dav_transfer(op: Literal["move", "copy"], items: list[str], to_folder: str) -> int:

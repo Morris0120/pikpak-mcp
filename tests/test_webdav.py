@@ -13,6 +13,7 @@ URL = "https://dav.example.com/dav"
 def dav(monkeypatch):
     fake = FakeDav(prefix="/dav", user="u", password="s3cret")
     monkeypatch.delenv("PIKPAK_USERNAME", raising=False)
+    monkeypatch.delenv("PIKPAK_TOKEN", raising=False)
     monkeypatch.delenv("PIKPAK_PASSWORD", raising=False)
     monkeypatch.setenv("PIKPAK_WEBDAV_URL", URL)
     monkeypatch.setenv("PIKPAK_WEBDAV_USERNAME", "u")

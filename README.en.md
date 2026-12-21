@@ -124,6 +124,10 @@ If you only upload a file now and then, you may not need it. Once your PikPak st
 It also comes with two prompts that supporting clients show as shortcuts: **Organize a PikPak folder** and **Free up PikPak space**. Folder names created by auto-sort are in Chinese (影片 = Video, 音樂 = Music, 圖片 = Images, 文件 = Documents, 電子書 = Ebooks, 字幕 = Subtitles, 壓縮檔 = Archives, 安裝檔 = Installers, 種子 = Torrents, 其他 = Other); use `by="extension"` or `by="month"` for language-neutral folder names.
 </details>
 
+### 🔑 Personal access token (new in v1.2)
+- Set `PIKPAK_TOKEN` to a token from PikPak web → Connected apps → Create personal access token. No password needed, so accounts that sign in with Google or Apple work too. It takes priority over `PIKPAK_USERNAME` / `PIKPAK_PASSWORD`.
+- `pikpak_status` shows which login is active, when the token expires and which features are available.
+
 ### 🌐 WebDAV (new in v1.1)
 - `pikpak_upload` / `pikpak_download`: move files or whole folders between this computer and PikPak
 - `pikpak_mount`: map PikPak as a drive (Windows `net use` or rclone)

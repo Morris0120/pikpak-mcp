@@ -17,7 +17,7 @@ from fake_pikpak import FakePikPak  # noqa: E402
 @pytest.fixture
 def drive(monkeypatch):
     fake = FakePikPak()
-    for k in ("PIKPAK_WEBDAV_URL", "PIKPAK_WEBDAV_USERNAME", "PIKPAK_WEBDAV_PASSWORD"):
+    for k in ("PIKPAK_TOKEN", "PIKPAK_WEBDAV_URL", "PIKPAK_WEBDAV_USERNAME", "PIKPAK_WEBDAV_PASSWORD"):
         monkeypatch.delenv(k, raising=False)
 
     async def get_client():

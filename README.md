@@ -103,10 +103,11 @@ PikPak 離線下載用久了，根目錄或「My Pack」裡塞滿影片、字幕
 - **只用 WebDAV 帳密也能用**：不想把主帳號密碼交給 MCP，可以只填 WebDAV 帳密，瀏覽、建立資料夾、搬移、複製、改名都會改走 WebDAV（空間、離線下載、分享、搜尋等功能仍需要主帳號）
 
 <details>
-<summary><b>📋 完整工具清單（30 個）</b></summary>
+<summary><b>📋 完整工具清單（31 個）</b></summary>
 
 | 分類 | 工具 | 說明 |
 |---|---|---|
+| 設定 | `pikpak_status` | 檢查登入方式、令牌到期日、哪些功能能用 |
 | 瀏覽 | `pikpak_list` | 列出資料夾，可排序、篩選 |
 | | `pikpak_file_info` | 檔案詳細資訊 |
 | | `pikpak_search` | 關鍵字＋類型遞迴搜尋 |
@@ -142,7 +143,8 @@ PikPak 離線下載用久了，根目錄或「My Pack」裡塞滿影片、字幕
 - **大量變更一律先預覽**：歸檔、批次改名、清空資料夾第一次只會回傳預覽和一組 `plan_id`，你同意後才會執行。預覽之後如果檔案有變動，`plan_id` 會對不上，就拒絕執行。
 - **不提供永久刪除**：只會移到垃圾桶，都可以救回。也沒有清空垃圾桶的功能。
 - **不會撞名覆蓋**：目的地已有同名檔案就跳過，並在預覽中列出。
-- **不存密碼**：只快取登入 token（`~/.pikpak-mcp/session.json`，權限 600），也能避免頻繁登入觸發風控。
+- **可以完全不用密碼**：推薦用 PikPak 網頁的個人訪問令牌登入，隨時可在網頁撤銷。用帳號密碼時也只快取登入 token（`~/.pikpak-mcp/session.json`，權限 600），不存密碼。
+- **令牌、密碼都不會出現在對話裡**：`pikpak_status` 只顯示登入方式和令牌到期日。
 - **限流保護**：掃描之間會自動間隔，批次操作每次最多 100 個。
 - **刪除和分享類工具會標記為 destructive**，Claude 會先問過你才執行。
 - **WebDAV 密碼不會出現在對話裡**：掛載與串流工具回傳的指令和網址都把密碼遮掉；只有你指定存到本機的 `.m3u` 播放清單會含密碼。WebDAV 模式同樣不提供刪除。
@@ -171,7 +173,12 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 - Windows：`%APPDATA%\Claude\claude_desktop_config.json`
 - macOS：`~/Library/Application Support/Claude/claude_desktop_config.json`
 
-加入以下內容。如果已經有其他 server，把 `"pikpak": {...}` 加在 `mcpServers` 裡的同一層就好：
+先準備登入資料（建議兩個都做）：
+
+1. **個人訪問令牌（推薦）**：PikPak 網頁 →「已連接應用」→「創建個人訪問令牌」。不需要帳號密碼，**Google／Apple 登入的帳號也能用**。
+2. **WebDAV（選用）**：在 PikPak 開啟 WebDAV，記下頁面上的伺服器網址、帳號、密碼。上傳、掛載磁碟機、播放清單需要它。
+
+然後加入以下內容。如果已經有其他 server，把 `"pikpak": {...}` 加在 `mcpServers` 裡的同一層就好：
 
 ```json
 {
@@ -180,31 +187,27 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
       "command": "uvx",
       "args": ["--from", "git+https://github.com/Morris0120/pikpak-mcp", "pikpak-mcp"],
       "env": {
-        "PIKPAK_USERNAME": "你的 PikPak 帳號（email 或手機）",
-        "PIKPAK_PASSWORD": "你的 PikPak 密碼"
+        "PIKPAK_TOKEN": "貼上個人訪問令牌",
+        "PIKPAK_WEBDAV_URL": "WebDAV 頁面上的網址",
+        "PIKPAK_WEBDAV_USERNAME": "WebDAV 帳號",
+        "PIKPAK_WEBDAV_PASSWORD": "WebDAV 密碼"
       }
     }
   }
 }
 ```
 
-#### （選用）加上 WebDAV
+沒用到的欄位可以刪掉或留空 `""`，不要留著說明文字。
 
-在 PikPak App 裡開啟 WebDAV，把頁面上的**伺服器網址、帳號、密碼**填進同一個 `env`：
+| 你填了 | 能用的功能 |
+|---|---|
+| 令牌 + WebDAV | 全部 |
+| 只有令牌 | 全部，除了上傳、掛載、播放清單 |
+| 只有 WebDAV | 瀏覽、搬移、複製、改名、上傳下載、掛載、播放清單 |
 
-```json
-"env": {
-  "PIKPAK_USERNAME": "你的 PikPak 帳號",
-  "PIKPAK_PASSWORD": "你的 PikPak 密碼",
-  "PIKPAK_WEBDAV_URL": "PikPak App 顯示的 WebDAV 網址",
-  "PIKPAK_WEBDAV_USERNAME": "WebDAV 帳號",
-  "PIKPAK_WEBDAV_PASSWORD": "WebDAV 密碼"
-}
-```
+不想用令牌也可以改填 `PIKPAK_USERNAME` / `PIKPAK_PASSWORD`（只適用有設定密碼的帳號）。兩者都填時優先用令牌。
 
-- 兩組都填：一般功能走 API，上傳／下載／掛載／串流走 WebDAV。
-- 只填 WebDAV 三個：不需要主帳號密碼，瀏覽和搬移類功能改走 WebDAV。
-- 只填主帳號：跟以前一樣；`pikpak_download` 仍可下載單一檔案（用 API 的下載連結）。
+設定好之後對 Claude 說「檢查 PikPak 連線」，它會用 `pikpak_status` 告訴你哪些功能能用、令牌哪天到期、哪裡要修。
 
 ### 3. 重開 Claude
 
@@ -215,7 +218,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 
 ```bash
 claude mcp add pikpak \
-  -e PIKPAK_USERNAME=你的帳號 -e PIKPAK_PASSWORD=你的密碼 \
+  -e PIKPAK_TOKEN=你的個人訪問令牌 \
   -- uvx --from git+https://github.com/Morris0120/pikpak-mcp pikpak-mcp
 ```
 </details>
@@ -240,13 +243,14 @@ claude mcp add pikpak \
 
 | 變數 | 必填 | 說明 |
 |---|:---:|---|
-| `PIKPAK_USERNAME` | ✅* | PikPak 帳號（email、手機或使用者名稱） |
+| `PIKPAK_TOKEN` | ✅* | PikPak 網頁的個人訪問令牌（推薦） |
+| `PIKPAK_USERNAME` | ✅* | PikPak 帳號（email、手機或使用者名稱），沒有令牌時使用 |
 | `PIKPAK_PASSWORD` | ✅* | PikPak 密碼 |
 | `PIKPAK_WEBDAV_URL` | | PikPak App WebDAV 頁面上的伺服器網址 |
 | `PIKPAK_WEBDAV_USERNAME` | | WebDAV 帳號（沒填就用 `PIKPAK_USERNAME`） |
 | `PIKPAK_WEBDAV_PASSWORD` | | WebDAV 密碼 |
 
-\* 主帳號和 WebDAV 至少要設定一組。
+\* 令牌、帳號密碼、WebDAV 至少要設定一種。
 | `PIKPAK_PROXY` | | 代理，如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080` |
 | `PIKPAK_SESSION_FILE` | | token 快取位置，預設 `~/.pikpak-mcp/session.json` |
 | `PIKPAK_THROTTLE` | | 掃描間隔秒數，預設 `0.15`，被限流時可調高 |

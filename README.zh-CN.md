@@ -124,6 +124,10 @@ PikPak 离线下载用久了，根目录或「My Pack」里塞满视频、字幕
 另外附两个 prompt（支持的客户端可以当快捷指令）：**整理 PikPak 文件夹**、**清理 PikPak 空间**。
 </details>
 
+### 🔑 个人访问令牌（v1.2 新增）
+- 把 PikPak 网页「已连接应用 → 创建个人访问令牌」得到的令牌填进 `PIKPAK_TOKEN`，不需要密码，Google／Apple 登录的账号也能用；优先于 `PIKPAK_USERNAME` / `PIKPAK_PASSWORD`。
+- `pikpak_status` 会显示当前登录方式、令牌到期时间和可用功能。
+
 ### 🌐 WebDAV（v1.1 新增）
 - `pikpak_upload` / `pikpak_download`：电脑 ⇄ PikPak 上传下载（可整个文件夹）
 - `pikpak_mount`：挂载成磁盘（Windows `net use` 或 rclone）

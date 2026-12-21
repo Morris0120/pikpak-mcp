@@ -43,6 +43,7 @@ def test_list_missing_path_is_clear_error(drive):
 
 def test_missing_credentials(monkeypatch):
     monkeypatch.delenv("PIKPAK_USERNAME", raising=False)
+    monkeypatch.delenv("PIKPAK_TOKEN", raising=False)
     monkeypatch.setattr(m, "_client", None)
     with pytest.raises(ToolError, match="PIKPAK_USERNAME"):
         run(m.pikpak_quota())
