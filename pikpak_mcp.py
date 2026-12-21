@@ -18,24 +18,30 @@ PikPak 改版時可能失效。
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx  # mcp 已經依賴 httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pikpakapi import PikPakApi
 from pikpakapi.PikpakException import PikpakException
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # stdio 傳輸用 stdout 交換訊息，日誌一律寫到 stderr
 logging.basicConfig(stream=sys.stderr, level=os.environ.get("PIKPAK_LOG_LEVEL", "WARNING"))
@@ -59,7 +65,11 @@ mcp = MCPServer(
         "work in two steps: call without plan_id to get a preview and a plan_id, show the user the "
         "preview, and only after they agree call again with that plan_id to apply it.\n"
         "Never trash files or create share links without the user's explicit confirmation in chat. "
-        "Start a cleanup with pikpak_folder_overview to see what is there."
+        "Start a cleanup with pikpak_folder_overview to see what is there.\n"
+        "WebDAV tools: pikpak_upload / pikpak_download move files between this computer and PikPak "
+        "(local paths must be absolute); pikpak_mount maps PikPak as a drive; pikpak_stream gives player URLs. "
+        "Ask before pikpak_mount with execute=true. If only WebDAV is configured, listing, renaming, moving and "
+        "copying still work but API-only tools (quota, offline download, share, search) report that they need the main account."
     ),
 )
 
@@ -132,8 +142,11 @@ async def get_client() -> PikPakApi:
         username = os.environ.get("PIKPAK_USERNAME", "").strip()
         password = os.environ.get("PIKPAK_PASSWORD", "")
         if not username or not password:
+            if _dav_settings() is not None:
+                raise _need_api("這個功能")
             raise RuntimeError(
-                "尚未設定 PIKPAK_USERNAME / PIKPAK_PASSWORD 環境變數，請在 MCP 設定檔的 env 中填入。"
+                "尚未設定 PIKPAK_USERNAME / PIKPAK_PASSWORD 環境變數，請在 MCP 設定檔的 env 中填入"
+                "（或只填 PIKPAK_WEBDAV_URL / PIKPAK_WEBDAV_USERNAME / PIKPAK_WEBDAV_PASSWORD 使用 WebDAV 模式）。"
             )
 
         session = _load_session(username)
@@ -151,6 +164,213 @@ async def get_client() -> PikPakApi:
         _save_session(client)
         _client = client
         return _client
+
+
+# ---------------------------------------------------------------------------
+# WebDAV（PikPak App 裡的 WebDAV 帳密；不需要主帳號密碼）
+# ---------------------------------------------------------------------------
+
+DAV_NS = "{DAV:}"
+_PROPFIND_BODY = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<d:propfind xmlns:d="DAV:"><d:prop>'
+    "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/><d:creationdate/>"
+    "</d:prop></d:propfind>"
+)
+CHUNK = 1024 * 1024
+
+
+def _api_configured() -> bool:
+    return bool(os.environ.get("PIKPAK_USERNAME", "").strip() and os.environ.get("PIKPAK_PASSWORD", ""))
+
+
+def _dav_settings() -> tuple[str, str, str] | None:
+    """回傳 (網址, 帳號, 密碼)；沒設定完整就回傳 None。"""
+    url = os.environ.get("PIKPAK_WEBDAV_URL", "").strip()
+    user = (os.environ.get("PIKPAK_WEBDAV_USERNAME") or os.environ.get("PIKPAK_USERNAME") or "").strip()
+    pw = os.environ.get("PIKPAK_WEBDAV_PASSWORD", "")
+    if url and user and pw:
+        return url.rstrip("/"), user, pw
+    return None
+
+
+def _use_dav() -> bool:
+    """瀏覽／搬移／改名這類兩邊都能做的操作：沒有主帳號、但有 WebDAV 時改走 WebDAV。"""
+    return not _api_configured() and _dav_settings() is not None
+
+
+def _need_api(what: str) -> RuntimeError:
+    return RuntimeError(
+        f"{what}只有 PikPak API 做得到，WebDAV 不支援。請在 MCP 設定檔的 env 填入 "
+        "PIKPAK_USERNAME / PIKPAK_PASSWORD（主帳號）才能使用。"
+    )
+
+
+def _dav_missing() -> RuntimeError:
+    return RuntimeError(
+        "這個功能需要 WebDAV。請在 MCP 設定檔的 env 填入 PIKPAK_WEBDAV_URL（PikPak App 的 WebDAV 頁面上的伺服器網址）、"
+        "PIKPAK_WEBDAV_USERNAME、PIKPAK_WEBDAV_PASSWORD（WebDAV 頁面上的帳號與密碼）。"
+    )
+
+
+class DavError(RuntimeError):
+    pass
+
+
+class Dav:
+    """最小的 WebDAV 用戶端。路徑一律是 PikPak 裡的 '/a/b' 形式。"""
+
+    def __init__(self, url: str, user: str, password: str, transport: Any = None) -> None:
+        import httpx  # mcp 已經依賴 httpx
+
+        self.base = url.rstrip("/")
+        self.base_path = urllib.parse.urlsplit(self.base).path.rstrip("/")
+        self.user = user
+        proxy = os.environ.get("PIKPAK_PROXY")
+        kwargs: dict[str, Any] = {"auth": (user, password), "timeout": httpx.Timeout(60, read=300), "follow_redirects": True}
+        if transport is not None:
+            kwargs["transport"] = transport
+        elif proxy:
+            kwargs["proxy"] = proxy
+        self.http = httpx.AsyncClient(**kwargs)
+
+    def url(self, path: str) -> str:
+        return self.base + urllib.parse.quote(_normalize(path), safe="/")
+
+    def _check(self, r: Any, path: str, ok: tuple[int, ...] = (200, 201, 204, 207)) -> None:
+        if r.status_code in ok:
+            return
+        if r.status_code == 401:
+            raise DavError("WebDAV 帳號或密碼錯誤（401）。請確認填的是 PikPak App WebDAV 頁面上的帳密。")
+        if r.status_code == 404:
+            raise DavError(f"找不到路徑：{_normalize(path)}")
+        if r.status_code == 405 and r.request.method == "MKCOL":
+            return  # 已存在
+        raise DavError(f"WebDAV {r.request.method} {_normalize(path)} 失敗：HTTP {r.status_code} {r.text[:200]}")
+
+    def _href_to_path(self, href: str) -> str:
+        p = urllib.parse.unquote(urllib.parse.urlsplit(href).path)
+        if self.base_path and p.startswith(self.base_path):
+            p = p[len(self.base_path):]
+        return _normalize(p)
+
+    async def stat(self, path: str) -> dict[str, Any]:
+        return (await self._propfind(path, 0))[0]
+
+    async def list(self, path: str) -> list[dict[str, Any]]:
+        me = _normalize(path)
+        return [e for e in await self._propfind(path, 1) if e["path"] != me]
+
+    async def _propfind(self, path: str, depth: int) -> list[dict[str, Any]]:
+        r = await self.http.request(
+            "PROPFIND", self.url(path), content=_PROPFIND_BODY,
+            headers={"Depth": str(depth), "Content-Type": "application/xml; charset=utf-8"},
+        )
+        self._check(r, path)
+        out = []
+        for resp in ET.fromstring(r.content).iter(f"{DAV_NS}response"):
+            href = resp.findtext(f"{DAV_NS}href") or ""
+            prop: dict[str, Any] = {}
+            for ps in resp.iter(f"{DAV_NS}propstat"):
+                if "200" in (ps.findtext(f"{DAV_NS}status") or "200"):
+                    pe = ps.find(f"{DAV_NS}prop")
+                    for el in (pe if pe is not None else []):
+                        prop[el.tag.replace(DAV_NS, "")] = el
+            rt = prop.get("resourcetype")
+            is_dir = rt is not None and rt.find(f"{DAV_NS}collection") is not None
+            p = self._href_to_path(href)
+            modified = prop["getlastmodified"].text if "getlastmodified" in prop else None
+            if modified:
+                try:
+                    modified = email.utils.parsedate_to_datetime(modified).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (TypeError, ValueError):
+                    pass
+            out.append({
+                "path": p,
+                "name": p.rsplit("/", 1)[-1],
+                "id": None,
+                "kind": "drive#folder" if is_dir else "drive#file",
+                "size": None if is_dir else int((prop["getcontentlength"].text or 0) if "getcontentlength" in prop else 0),
+                "mime_type": prop["getcontenttype"].text if "getcontenttype" in prop else None,
+                "modified_time": modified,
+                "created_time": prop["creationdate"].text if "creationdate" in prop else None,
+            })
+        return out
+
+    async def exists(self, path: str) -> bool:
+        try:
+            await self.stat(path)
+            return True
+        except DavError as e:
+            if "找不到路徑" in str(e):
+                return False
+            raise
+
+    async def mkdirs(self, path: str) -> None:
+        cur = ""
+        for part in _normalize(path).strip("/").split("/"):
+            if not part:
+                continue
+            cur += "/" + part
+            r = await self.http.request("MKCOL", self.url(cur))
+            if r.status_code == 405 or r.status_code == 301:
+                continue  # 已存在
+            self._check(r, cur)
+
+    async def _transfer(self, method: str, src: str, dst: str, overwrite: bool) -> None:
+        r = await self.http.request(
+            method, self.url(src),
+            headers={"Destination": self.url(dst), "Overwrite": "T" if overwrite else "F", "Depth": "infinity"},
+        )
+        if r.status_code == 412:
+            raise DavError(f"目標已有同名項目：{_normalize(dst)}")
+        self._check(r, src)
+
+    async def move(self, src: str, dst: str, overwrite: bool = False) -> None:
+        await self._transfer("MOVE", src, dst, overwrite)
+
+    async def copy(self, src: str, dst: str, overwrite: bool = False) -> None:
+        await self._transfer("COPY", src, dst, overwrite)
+
+    async def download(self, path: str, local: Path) -> int:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        tmp = local.with_name(local.name + ".part")
+        n = 0
+        async with self.http.stream("GET", self.url(path)) as r:
+            if r.status_code != 200:
+                await r.aread()
+                self._check(r, path, ok=(200,))
+            with open(tmp, "wb") as fh:
+                async for chunk in r.aiter_bytes(CHUNK):
+                    fh.write(chunk)
+                    n += len(chunk)
+        os.replace(tmp, local)
+        return n
+
+    async def upload(self, local: Path, path: str) -> int:
+        size = local.stat().st_size
+
+        async def body():
+            with open(local, "rb") as fh:
+                while chunk := fh.read(CHUNK):
+                    yield chunk
+
+        r = await self.http.put(self.url(path), content=body(), headers={"Content-Length": str(size)})
+        self._check(r, path)
+        return size
+
+
+_dav: Dav | None = None
+
+
+def get_dav() -> Dav:
+    global _dav
+    if _dav is None:
+        s = _dav_settings()
+        if s is None:
+            raise _dav_missing()
+        _dav = Dav(*s)
+    return _dav
 
 
 # ---------------------------------------------------------------------------
@@ -427,7 +647,7 @@ def tool(**kwargs: Any):
         async def wrapper(*a, **kw):
             try:
                 return await fn(*a, **kw)
-            except (ValueError, RuntimeError, PikpakException) as e:
+            except (ValueError, RuntimeError, PikpakException, OSError, httpx.HTTPError) as e:
                 raise ToolError(str(e)) from e
 
         return mcp.tool(**kwargs)(wrapper)
@@ -454,11 +674,21 @@ async def pikpak_list(
     limit: 每頁筆數（1–500）。
     page_token: 上次結果的 next_page_token，用來翻頁。
     """
-    client = await get_client()
-    parent_id = await resolve(client, path)
-    data = await client.file_list(size=_clamp(limit, 1, 500), parent_id=parent_id, next_page_token=page_token)
-    base = _normalize(path) if path.startswith("/") else None
-    raw = data.get("files", [])
+    if _use_dav():
+        base = _require_path(path)
+        raw = await get_dav().list(base)
+        page_token = None
+        data: dict[str, Any] = {"files": raw[: _clamp(limit, 1, 10000)]}
+    else:
+        client = await get_client()
+        parent_id = await resolve(client, path)
+        data = await client.file_list(size=_clamp(limit, 1, 500), parent_id=parent_id, next_page_token=page_token)
+        base = _normalize(path) if path.startswith("/") else None
+    return _list_result(path, base, data, sort_by, only)
+
+
+def _list_result(path: str, base: str | None, data: dict[str, Any], sort_by: str, only: str) -> dict[str, Any]:
+    raw = list(data.get("files", []))
     if only == "folders":
         raw = [f for f in raw if _is_folder(f)]
     elif only == "files":
@@ -481,6 +711,14 @@ async def pikpak_list(
 @tool(annotations=READ)
 async def pikpak_file_info(file: str) -> dict[str, Any]:
     """查看單一檔案或資料夾的詳細資訊（大小、時間、雜湊、類型、所在資料夾 id 等）。file 為路徑或 id。"""
+    if _use_dav():
+        norm = _require_path(file, "file")
+        if norm == "/":
+            raise ValueError("根目錄沒有詳細資訊，請用 pikpak_list")
+        f = await get_dav().stat(norm)
+        out = _brief(f, None)
+        out.update({"path": norm, "size_bytes": f["size"], "mime_type": f["mime_type"], "via": "webdav"})
+        return out
     client = await get_client()
     fid = await resolve(client, file)
     if fid is None:
@@ -888,6 +1126,9 @@ async def pikpak_retry_task(task_ids: list[str]) -> dict[str, Any]:
 async def pikpak_create_folder(path: str) -> dict[str, Any]:
     """建立資料夾（可一次建多層，如 "/課程/熱力學/講義"）。已存在就直接回傳它。"""
     norm = _require_path(path)
+    if _use_dav():
+        await get_dav().mkdirs(norm)
+        return {"path": norm, "via": "webdav"}
     client = await get_client()
     fid = await resolve(client, norm, create=True)
     return {"path": norm, "id": fid}
@@ -898,6 +1139,13 @@ async def pikpak_rename(file: str, new_name: str) -> dict[str, Any]:
     """重新命名單一檔案或資料夾。file 為路徑或 id。批次改名請用 pikpak_batch_rename。"""
     if not new_name.strip() or "/" in new_name:
         raise ValueError("新名稱不能是空的，也不能含有 /")
+    if _use_dav():
+        src = _require_path(file, "file")
+        if src == "/":
+            raise ValueError("不能重新命名根目錄")
+        dst = _join(src.rsplit("/", 1)[0] or "/", new_name.strip())
+        await get_dav().move(src, dst)
+        return {"path": dst, "new_name": new_name.strip(), "via": "webdav"}
     client = await get_client()
     fid = await resolve(client, file)
     if fid is None:
@@ -913,6 +1161,9 @@ async def pikpak_move(items: list[str], to_folder: str) -> dict[str, Any]:
 
     items: 要搬的路徑或 id 清單。to_folder: 目標資料夾路徑或 id；"/" 為根目錄。
     """
+    if _use_dav():
+        n = await _dav_transfer("move", items, to_folder)
+        return {"moved": n, "to": _normalize(to_folder), "via": "webdav"}
     client = await get_client()
     ids = await resolve_many(client, items)
     dest = await resolve(client, to_folder, create=True)
@@ -927,6 +1178,9 @@ async def pikpak_move(items: list[str], to_folder: str) -> dict[str, Any]:
 @tool(annotations=WRITE)
 async def pikpak_copy(items: list[str], to_folder: str) -> dict[str, Any]:
     """把檔案或資料夾複製到另一個資料夾（目標路徑不存在會自動建立）。"""
+    if _use_dav():
+        n = await _dav_transfer("copy", items, to_folder)
+        return {"copied": n, "to": _normalize(to_folder), "via": "webdav"}
     client = await get_client()
     ids = await resolve_many(client, items)
     dest = await resolve(client, to_folder, create=True)
@@ -1310,6 +1564,315 @@ async def pikpak_remove_empty_folders(path: str = "/", max_depth: int = 6, plan_
         await client.delete_to_trash(chunk)
     _invalidate_cache(client)
     return {"mode": "applied", "trashed": len(ids), "ids": ids, "note": "可用 pikpak_restore 救回。"}
+
+
+# ---------------------------------------------------------------------------
+# WebDAV 工具：本機上傳／下載、掛載成磁碟機、播放器串流
+# ---------------------------------------------------------------------------
+
+VIDEO_AUDIO = CATEGORIES["影片"] | CATEGORIES["音樂"]
+
+
+async def _dav_transfer(op: Literal["move", "copy"], items: list[str], to_folder: str) -> int:
+    if not items:
+        raise ValueError("沒有指定任何檔案")
+    dav = get_dav()
+    dest = _require_path(to_folder, "to_folder")
+    srcs = [_require_path(i, "items") for i in items]
+    if "/" in srcs:
+        raise ValueError("不能對根目錄本身做這個操作")
+    for s in srcs:
+        if dest == s or dest.startswith(s + "/"):
+            raise ValueError("不能把資料夾搬進它自己")
+    await dav.mkdirs(dest)
+    for s in srcs:
+        await getattr(dav, op)(s, _join(dest, s.rsplit("/", 1)[-1]))
+    return len(srcs)
+
+
+def _local_path(p: str) -> Path:
+    path = Path(os.path.expandvars(p)).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"本機路徑請用完整路徑（例如 C:\\Users\\你\\Downloads），收到的是：{p}")
+    return path
+
+
+async def _dav_walk_files(dav: Dav, root: str) -> list[dict[str, Any]]:
+    """遞迴列出 root 底下所有檔案（WebDAV）。"""
+    out: list[dict[str, Any]] = []
+    queue = deque([root])
+    folders = 0
+    while queue:
+        folders += 1
+        if folders > MAX_FOLDERS_PER_SCAN:
+            raise ValueError(f"資料夾太多（超過 {MAX_FOLDERS_PER_SCAN} 個），請指定比較小的資料夾")
+        for e in await dav.list(queue.popleft()):
+            (queue.append(e["path"]) if _is_folder(e) else out.append(e))
+    return out
+
+
+@tool(annotations=WRITE)
+async def pikpak_upload(local_paths: list[str], to_folder: str = "/", overwrite: bool = False) -> dict[str, Any]:
+    """把電腦上的檔案或資料夾上傳到 PikPak（經由 WebDAV）。
+
+    local_paths: 本機的完整路徑清單，可以是檔案或資料夾（資料夾會連同結構整個上傳）。
+    to_folder: PikPak 的目標資料夾路徑，不存在會自動建立。
+    overwrite: PikPak 已有同名檔案時是否覆蓋；預設跳過。
+    """
+    if not local_paths:
+        raise ValueError("沒有指定要上傳的檔案")
+    dav = get_dav()
+    dest = _require_path(to_folder, "to_folder")
+    jobs: list[tuple[Path, str]] = []
+    for raw in local_paths:
+        src = _local_path(raw)
+        if src.is_file():
+            jobs.append((src, _join(dest, src.name)))
+        elif src.is_dir():
+            for f in sorted(src.rglob("*")):
+                if f.is_file():
+                    rel = f.relative_to(src.parent).as_posix()
+                    jobs.append((f, _join(dest, rel)))
+        else:
+            raise ValueError(f"本機找不到：{src}")
+    made: set[str] = set()
+    results = []
+    total = 0
+    for local, remote in jobs:
+        parent = remote.rsplit("/", 1)[0] or "/"
+        if parent not in made:
+            await dav.mkdirs(parent)
+            made.add(parent)
+        try:
+            if not overwrite and await dav.exists(remote):
+                results.append({"file": remote, "ok": True, "skipped": "已存在"})
+                continue
+            n = await dav.upload(local, remote)
+            total += n
+            results.append({"file": remote, "ok": True, "size": _human_size(n)})
+        except (DavError, OSError, httpx.HTTPError) as e:
+            results.append({"file": remote, "ok": False, "error": str(e)})
+    return {
+        "uploaded": sum(r["ok"] and "skipped" not in r for r in results),
+        "skipped": sum("skipped" in r for r in results),
+        "failed": sum(not r["ok"] for r in results),
+        "total_size": _human_size(total),
+        "files": results[:200],
+    }
+
+
+@tool(annotations=WRITE)
+async def pikpak_download(items: list[str], local_folder: str, overwrite: bool = False) -> dict[str, Any]:
+    """把 PikPak 的檔案或資料夾下載到電腦上的資料夾。
+
+    items: PikPak 路徑清單（資料夾會連同結構整個下載，需要 WebDAV）。
+    local_folder: 電腦上的完整資料夾路徑，例如 C:\\Users\\你\\Downloads。
+    overwrite: 本機已有同名檔案時是否覆蓋；預設跳過。
+    有設定 WebDAV 就走 WebDAV；沒有的話用 PikPak API 的下載連結（只能下載單一檔案，不能下載資料夾）。
+    """
+    if not items:
+        raise ValueError("沒有指定要下載的檔案")
+    target = _local_path(local_folder)
+    target.mkdir(parents=True, exist_ok=True)
+    jobs: list[tuple[str, Path]] = []  # (PikPak 路徑或 id, 本機檔案)
+    dav = get_dav() if _dav_settings() else None
+    for item in items:
+        if dav is None:
+            jobs.append((item, Path()))  # 稍後用 API 取得檔名
+            continue
+        src = _require_path(item, "items")
+        info = await dav.stat(src)
+        if _is_folder(info):
+            base = src.rsplit("/", 1)[0]
+            for f in await _dav_walk_files(dav, src):
+                rel = f["path"][len(base):].lstrip("/")
+                jobs.append((f["path"], target.joinpath(*rel.split("/"))))
+        else:
+            jobs.append((src, target / info["name"]))
+    results = []
+    total = 0
+    for remote, local in jobs:
+        try:
+            if dav is not None:
+                if local.exists() and not overwrite:
+                    results.append({"file": str(local), "ok": True, "skipped": "本機已存在"})
+                    continue
+                n = await dav.download(remote, local)
+            else:
+                n, local, skipped = await _api_download(remote, target, overwrite)
+                if skipped:
+                    results.append({"file": str(local), "ok": True, "skipped": "本機已存在"})
+                    continue
+            total += n
+            results.append({"file": str(local), "ok": True, "size": _human_size(n)})
+        except (DavError, OSError, httpx.HTTPError, ValueError, RuntimeError, PikpakException) as e:
+            results.append({"file": str(local) if str(local) != "." else remote, "ok": False, "error": str(e)})
+    return {
+        "downloaded": sum(r["ok"] and "skipped" not in r for r in results),
+        "skipped": sum("skipped" in r for r in results),
+        "failed": sum(not r["ok"] for r in results),
+        "total_size": _human_size(total),
+        "local_folder": str(target),
+        "via": "webdav" if dav else "api",
+        "files": results[:200],
+    }
+
+
+async def _api_download(item: str, target: Path, overwrite: bool) -> tuple[int, Path, bool]:
+    client = await get_client()
+    fid = await resolve(client, item)
+    if fid is None:
+        raise ValueError("請指定一個檔案，不是根目錄")
+    info = await client.get_download_url(fid)
+    if _is_folder(info):
+        raise _dav_missing()
+    name = info.get("name") or fid
+    local = target / name
+    if local.exists() and not overwrite:
+        return 0, local, True
+    url = info.get("web_content_link")
+    if not url:
+        raise RuntimeError("PikPak 沒有回傳下載連結")
+    tmp = local.with_name(local.name + ".part")
+    n = 0
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60, read=300), follow_redirects=True) as http:
+        async with http.stream("GET", url) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as fh:
+                async for chunk in r.aiter_bytes(CHUNK):
+                    fh.write(chunk)
+                    n += len(chunk)
+    os.replace(tmp, local)
+    return n, local, False
+
+
+def _cred_url(dav: Dav, path: str) -> str:
+    """帶帳密的網址，只寫進本機檔案，不回傳給對話。"""
+    s = _dav_settings()
+    assert s is not None
+    parts = urllib.parse.urlsplit(dav.url(path))
+    auth = urllib.parse.quote(s[1], safe="") + ":" + urllib.parse.quote(s[2], safe="")
+    return urllib.parse.urlunsplit((parts.scheme, f"{auth}@{parts.netloc}", parts.path, parts.query, ""))
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
+async def pikpak_mount(
+    method: Literal["windows", "rclone"] = "windows",
+    drive_letter: str = "P",
+    execute: bool = False,
+) -> dict[str, Any]:
+    """把 PikPak 掛載成電腦上的磁碟機（經由 WebDAV）。
+
+    method: windows（用 Windows 內建的 net use，免安裝）或 rclone（需要先安裝 rclone，Windows 另需 WinFsp；
+      速度和穩定性較好，也沒有 Windows 內建 50 MB 單檔上限）。
+    drive_letter: 磁碟機代號，預設 P。
+    execute: false 只回傳指令讓使用者自己執行；true 直接在這台電腦上執行（請先取得使用者同意）。
+      rclone 模式的 execute 只會建立 rclone 設定，掛載指令會一直執行，要使用者自己在終端機開。
+    回傳內容不會包含密碼。
+    """
+    s = _dav_settings()
+    if s is None:
+        raise _dav_missing()
+    url, user, pw = s
+    letter = drive_letter.strip().rstrip(":").upper()
+    if not re.fullmatch(r"[D-Z]", letter):
+        raise ValueError("磁碟機代號請用 D 到 Z 之間的一個英文字母")
+    out: dict[str, Any] = {"method": method, "drive": f"{letter}:"}
+    if method == "windows":
+        shown = f'net use {letter}: "{url}" /user:"{user}" "<WebDAV密碼>" /persistent:yes'
+        out.update({
+            "command": shown,
+            "unmount_command": f"net use {letter}: /delete",
+            "notes": [
+                "Windows 內建 WebDAV 預設單檔上限約 50 MB，超過的檔案會讀不到；大檔案請改用 rclone。",
+                "若出現「系統錯誤 67」，請確認 WebClient 服務已啟動（services.msc → WebClient → 啟動）。",
+                "網址若是 http:// 而不是 https://，Windows 預設會拒絕基本驗證，建議改用 rclone。",
+            ],
+        })
+        if execute:
+            if os.name != "nt":
+                raise ValueError("windows 模式只能在 Windows 上執行，請改用 method=rclone")
+            r = subprocess.run(
+                ["net", "use", f"{letter}:", url, f"/user:{user}", pw, "/persistent:yes"],
+                capture_output=True, timeout=120,
+            )
+            msg = (r.stdout + r.stderr).decode(errors="replace").replace(pw, "***")
+            out.update({"executed": True, "ok": r.returncode == 0, "output": msg.strip()[:1000]})
+    else:
+        mount = f"rclone mount pikpak: {letter}: --vfs-cache-mode full" if os.name == "nt" else "rclone mount pikpak: ~/PikPak --vfs-cache-mode full"
+        out.update({
+            "config_command": f'rclone config create pikpak webdav url="{url}" vendor=other user="{user}" pass="<WebDAV密碼>"',
+            "mount_command": mount,
+            "notes": [
+                "rclone config create 會自動把密碼加密後存起來。",
+                "Windows 要先安裝 WinFsp（https://winfsp.dev）才能 rclone mount。",
+                "mount 指令會一直執行，關掉視窗就會卸載；也可以用 rclone copy / rclone sync 不掛載直接同步。",
+            ],
+        })
+        if execute:
+            exe = shutil.which("rclone")
+            if not exe:
+                raise RuntimeError("找不到 rclone，請先安裝（Windows 可用：winget install Rclone.Rclone）")
+            r = subprocess.run(
+                [exe, "config", "create", "pikpak", "webdav", f"url={url}", "vendor=other", f"user={user}", f"pass={pw}"],
+                capture_output=True, timeout=60,
+            )
+            msg = (r.stdout + r.stderr).decode(errors="replace").replace(pw, "***")
+            out.update({"executed": True, "ok": r.returncode == 0, "output": msg.strip()[:1000]})
+    return out
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
+async def pikpak_stream(
+    path: str,
+    save_playlist: str | None = None,
+    open_player: bool = False,
+) -> dict[str, Any]:
+    """取得影片／音樂的串流網址，給 PotPlayer、VLC、Infuse、nPlayer 等播放器使用。
+
+    path: PikPak 上的影片檔或資料夾路徑（資料夾會列出裡面所有影音檔，依名稱排序）。
+    save_playlist: 電腦上的 .m3u 完整路徑；會把帶登入資訊的 WebDAV 網址寫進這個播放清單，
+      用播放器打開就能直接播，不用另外輸入帳密（檔案裡含 WebDAV 密碼，請勿分享）。
+    open_player: true 時用系統預設程式打開 save_playlist（需同時指定 save_playlist）。
+    回傳的網址不含密碼；播放器詢問帳密時填 WebDAV 帳密。沒設定 WebDAV 時改用 PikPak API 的臨時直連。
+    """
+    if not _dav_settings():
+        if save_playlist or open_player:
+            raise _dav_missing()
+        r = await pikpak_download_link(path)
+        return {"via": "api", "note": "這些是臨時直連網址，幾小時後失效；設定 WebDAV 可得到固定網址。", **r}
+    dav = get_dav()
+    norm = _require_path(path)
+    info = await dav.stat(norm) if norm != "/" else {"kind": "drive#folder"}
+    if _is_folder(info):
+        files = [e for e in await dav.list(norm) if not _is_folder(e) and _ext(e["name"]) in VIDEO_AUDIO]
+        files.sort(key=lambda e: _natural_key(e["name"]))
+        if not files:
+            raise ValueError(f"{norm} 裡沒有影片或音樂檔")
+    else:
+        files = [info]
+    items = [{"name": f["name"], "size": _human_size(f["size"]), "url": dav.url(f["path"])} for f in files]
+    out: dict[str, Any] = {"via": "webdav", "login_user": dav.user, "count": len(items), "items": items[:200]}
+    if save_playlist:
+        pl = _local_path(save_playlist)
+        if pl.suffix.lower() not in (".m3u", ".m3u8"):
+            pl = pl.with_suffix(".m3u")
+        pl.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["#EXTM3U"]
+        for f in files:
+            lines += [f"#EXTINF:-1,{f['name']}", _cred_url(dav, f["path"])]
+        pl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        out["playlist"] = str(pl)
+        out["playlist_note"] = "播放清單裡含 WebDAV 密碼，只留在自己電腦上，不要分享。"
+        if open_player:
+            if os.name == "nt":
+                os.startfile(str(pl))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(pl)])
+            out["opened"] = True
+    elif open_player:
+        raise ValueError("open_player 需要同時指定 save_playlist")
+    return out
 
 
 # ---------------------------------------------------------------------------

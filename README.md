@@ -96,8 +96,14 @@ PikPak 離線下載用久了，根目錄或「My Pack」裡塞滿影片、字幕
 - 取得直接下載連結與串流連結、建立分享連結（可加提取碼和期限）
 - 預覽別人的分享連結、轉存到自己的雲端
 
+### 🌐 WebDAV（v1.1 新增）
+- **本機上傳／下載**：把電腦上的檔案或整個資料夾傳上 PikPak，或把 PikPak 的東西下載回電腦
+- **一鍵掛載成磁碟機**：用 Windows 內建 `net use` 或 rclone 把 PikPak 變成 `P:`
+- **播放器串流**：產生 PotPlayer／VLC／Infuse 可用的固定網址，或直接存成 `.m3u` 播放清單打開
+- **只用 WebDAV 帳密也能用**：不想把主帳號密碼交給 MCP，可以只填 WebDAV 帳密，瀏覽、建立資料夾、搬移、複製、改名都會改走 WebDAV（空間、離線下載、分享、搜尋等功能仍需要主帳號）
+
 <details>
-<summary><b>📋 完整工具清單（26 個）</b></summary>
+<summary><b>📋 完整工具清單（30 個）</b></summary>
 
 | 分類 | 工具 | 說明 |
 |---|---|---|
@@ -120,6 +126,9 @@ PikPak 離線下載用久了，根目錄或「My Pack」裡塞滿影片、字幕
 | 分享 | `pikpak_download_link` | 下載與串流連結 |
 | | `pikpak_share` | 建立分享 |
 | | `pikpak_share_preview` / `pikpak_save_share` | 預覽、轉存別人的分享 |
+| WebDAV | `pikpak_upload` / `pikpak_download` | 電腦 ⇄ PikPak 上傳下載（可整個資料夾） |
+| | `pikpak_mount` | 掛載成磁碟機（net use / rclone） |
+| | `pikpak_stream` | 播放器串流網址、`.m3u` 播放清單 |
 
 另外附兩個 prompt（支援的用戶端可以當快捷指令）：**整理 PikPak 資料夾**、**清理 PikPak 空間**。
 </details>
@@ -136,6 +145,7 @@ PikPak 離線下載用久了，根目錄或「My Pack」裡塞滿影片、字幕
 - **不存密碼**：只快取登入 token（`~/.pikpak-mcp/session.json`，權限 600），也能避免頻繁登入觸發風控。
 - **限流保護**：掃描之間會自動間隔，批次操作每次最多 100 個。
 - **刪除和分享類工具會標記為 destructive**，Claude 會先問過你才執行。
+- **WebDAV 密碼不會出現在對話裡**：掛載與串流工具回傳的指令和網址都把密碼遮掉；只有你指定存到本機的 `.m3u` 播放清單會含密碼。WebDAV 模式同樣不提供刪除。
 
 ---
 
@@ -178,6 +188,24 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 }
 ```
 
+#### （選用）加上 WebDAV
+
+在 PikPak App 裡開啟 WebDAV，把頁面上的**伺服器網址、帳號、密碼**填進同一個 `env`：
+
+```json
+"env": {
+  "PIKPAK_USERNAME": "你的 PikPak 帳號",
+  "PIKPAK_PASSWORD": "你的 PikPak 密碼",
+  "PIKPAK_WEBDAV_URL": "PikPak App 顯示的 WebDAV 網址",
+  "PIKPAK_WEBDAV_USERNAME": "WebDAV 帳號",
+  "PIKPAK_WEBDAV_PASSWORD": "WebDAV 密碼"
+}
+```
+
+- 兩組都填：一般功能走 API，上傳／下載／掛載／串流走 WebDAV。
+- 只填 WebDAV 三個：不需要主帳號密碼，瀏覽和搬移類功能改走 WebDAV。
+- 只填主帳號：跟以前一樣；`pikpak_download` 仍可下載單一檔案（用 API 的下載連結）。
+
 ### 3. 重開 Claude
 
 **完全關閉**再重新打開 Claude 桌面 App，在對話框的工具選單看到 `pikpak` 就成功了。試著說：「我的 PikPak 還剩多少空間？」
@@ -212,8 +240,13 @@ claude mcp add pikpak \
 
 | 變數 | 必填 | 說明 |
 |---|:---:|---|
-| `PIKPAK_USERNAME` | ✅ | PikPak 帳號（email、手機或使用者名稱） |
-| `PIKPAK_PASSWORD` | ✅ | PikPak 密碼 |
+| `PIKPAK_USERNAME` | ✅* | PikPak 帳號（email、手機或使用者名稱） |
+| `PIKPAK_PASSWORD` | ✅* | PikPak 密碼 |
+| `PIKPAK_WEBDAV_URL` | | PikPak App WebDAV 頁面上的伺服器網址 |
+| `PIKPAK_WEBDAV_USERNAME` | | WebDAV 帳號（沒填就用 `PIKPAK_USERNAME`） |
+| `PIKPAK_WEBDAV_PASSWORD` | | WebDAV 密碼 |
+
+\* 主帳號和 WebDAV 至少要設定一組。
 | `PIKPAK_PROXY` | | 代理，如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080` |
 | `PIKPAK_SESSION_FILE` | | token 快取位置，預設 `~/.pikpak-mcp/session.json` |
 | `PIKPAK_THROTTLE` | | 掃描間隔秒數，預設 `0.15`，被限流時可調高 |

@@ -124,6 +124,13 @@ If you only upload a file now and then, you may not need it. Once your PikPak st
 It also comes with two prompts that supporting clients show as shortcuts: **Organize a PikPak folder** and **Free up PikPak space**. Folder names created by auto-sort are in Chinese (影片 = Video, 音樂 = Music, 圖片 = Images, 文件 = Documents, 電子書 = Ebooks, 字幕 = Subtitles, 壓縮檔 = Archives, 安裝檔 = Installers, 種子 = Torrents, 其他 = Other); use `by="extension"` or `by="month"` for language-neutral folder names.
 </details>
 
+### 🌐 WebDAV (new in v1.1)
+- `pikpak_upload` / `pikpak_download`: move files or whole folders between this computer and PikPak
+- `pikpak_mount`: map PikPak as a drive (Windows `net use` or rclone)
+- `pikpak_stream`: stable URLs for PotPlayer / VLC / Infuse, or a local `.m3u` playlist
+- WebDAV-only mode: set just `PIKPAK_WEBDAV_URL`, `PIKPAK_WEBDAV_USERNAME`, `PIKPAK_WEBDAV_PASSWORD` (from the WebDAV page in the PikPak app) and listing, creating folders, moving, copying and renaming go through WebDAV without your main password. Quota, offline download, sharing and search still need the main account.
+- Passwords never appear in tool output; only a playlist you save locally contains them.
+
 ---
 
 ## 🛡️ Safety by design

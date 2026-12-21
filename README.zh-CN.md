@@ -124,6 +124,13 @@ PikPak 离线下载用久了，根目录或「My Pack」里塞满视频、字幕
 另外附两个 prompt（支持的客户端可以当快捷指令）：**整理 PikPak 文件夹**、**清理 PikPak 空间**。
 </details>
 
+### 🌐 WebDAV（v1.1 新增）
+- `pikpak_upload` / `pikpak_download`：电脑 ⇄ PikPak 上传下载（可整个文件夹）
+- `pikpak_mount`：挂载成磁盘（Windows `net use` 或 rclone）
+- `pikpak_stream`：给 PotPlayer／VLC／Infuse 的固定串流网址，或存成本机 `.m3u` 播放列表
+- 只用 WebDAV 账密：只填 `PIKPAK_WEBDAV_URL`、`PIKPAK_WEBDAV_USERNAME`、`PIKPAK_WEBDAV_PASSWORD`（PikPak App 的 WebDAV 页面），浏览、建文件夹、移动、复制、改名会改走 WebDAV，不需要主账号密码；空间、离线下载、分享、搜索仍需主账号。
+- 工具输出不会包含密码，只有你存到本机的播放列表会含密码。
+
 ---
 
 ## 🛡️ 安全设计
