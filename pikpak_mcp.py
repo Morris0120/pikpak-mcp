@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
@@ -43,7 +44,7 @@ from mcp.types import ToolAnnotations
 from pikpakapi import PikPakApi
 from pikpakapi.PikpakException import PikpakException
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 # stdio 傳輸用 stdout 交換訊息，日誌一律寫到 stderr
 logging.basicConfig(stream=sys.stderr, level=os.environ.get("PIKPAK_LOG_LEVEL", "WARNING"))
@@ -54,7 +55,7 @@ SESSION_FILE = Path(
 ).expanduser()
 # 每掃一個資料夾之間的間隔（秒），避免請求太密集被 PikPak 限流
 THROTTLE = float(os.environ.get("PIKPAK_THROTTLE", "0.15"))
-MAX_FOLDERS_PER_SCAN = int(os.environ.get("PIKPAK_MAX_FOLDERS", "500"))
+MAX_FOLDERS_PER_SCAN = int(os.environ.get("PIKPAK_MAX_FOLDERS", "1500"))  # 每次呼叫最多掃幾個資料夾
 BATCH = 100  # 批次搬移／刪除每次最多幾個 id
 
 mcp = MCPServer(
@@ -593,7 +594,8 @@ def _require_path(path: str, what: str = "path") -> str:
 
 
 def _invalidate_cache(client: PikPakApi) -> None:
-    # 搬移、改名、刪除後，路徑→id 的快取會過期
+    # 搬移、改名、刪除後，路徑→id 的快取和還沒掃完的分批掃描都會過期
+    _scans.clear()
     try:
         client._path_id_cache.clear()
     except AttributeError:
@@ -614,13 +616,16 @@ async def _list_all(client: PikPakApi, parent_id: str | None, cap: int = 10000) 
 
 
 class Scan:
-    """遞迴掃描結果。"""
+    """遞迴掃描結果。大的雲端會分好幾次呼叫掃完，queue 記住還沒掃的資料夾。"""
 
     def __init__(self) -> None:
         self.entries: list[tuple[dict[str, Any], str, int]] = []  # (檔案, 完整路徑, 深度)
         self.children: dict[str | None, list[dict[str, Any]]] = {}  # 已掃描資料夾 → 子項目
         self.folder_paths: dict[str | None, str] = {}
         self.truncated = False
+        self.queue: deque[tuple[str | None, str, int]] = deque()
+        self.updated = 0.0
+        self.calls = 0
 
     @property
     def files(self) -> list[tuple[dict[str, Any], str]]:
@@ -631,7 +636,27 @@ class Scan:
         return [(f, p) for f, p, _ in self.entries if _is_folder(f)]
 
     def meta(self) -> dict[str, Any]:
-        return {"folders_scanned": len(self.children), "truncated": self.truncated}
+        out: dict[str, Any] = {"folders_scanned": len(self.children), "truncated": self.truncated}
+        if self.truncated and self.queue:
+            out["scan_progress"] = {
+                "folders_done": len(self.children),
+                "folders_waiting": len(self.queue),
+                "batches_so_far": self.calls,
+                "how_to_continue": "雲端太大，這次只掃了一部分。用完全相同的參數再呼叫一次這個工具，"
+                "會從上次停下的地方接著掃（結果會累積），直到 truncated 變成 false。",
+            }
+        return out
+
+
+# 分批掃描：每次呼叫最多掃這麼多資料夾或這麼多秒，沒掃完就存起來，下次同樣參數接著掃
+SCAN_SECONDS = float(os.environ.get("PIKPAK_SCAN_SECONDS", "40"))
+MAX_TOTAL_FOLDERS = int(os.environ.get("PIKPAK_MAX_TOTAL_FOLDERS", "50000"))
+SCAN_RESUME_TTL = 30 * 60
+_scans: dict[Any, Scan] = {}
+
+
+def _scan_key(root_id: str | None, root_path: str, max_depth: int, max_items: int, skip_paths: set[str] | None) -> Any:
+    return (root_id, root_path, max_depth, max_items, frozenset(skip_paths or ()))
 
 
 async def _walk(
@@ -639,16 +664,33 @@ async def _walk(
     root_id: str | None,
     root_path: str,
     max_depth: int,
-    max_items: int = 50000,
+    max_items: int = 200000,
     skip_paths: set[str] | None = None,
 ) -> Scan:
-    """廣度優先掃描。depth=1 是 root 底下那層。"""
-    scan = Scan()
-    scan.folder_paths[root_id] = root_path
-    queue: deque[tuple[str | None, str, int]] = deque([(root_id, root_path, 1)])
+    """廣度優先掃描。depth=1 是 root 底下那層。
+
+    小的資料夾一次掃完；大的在達到每次上限（PIKPAK_MAX_FOLDERS 個資料夾或 PIKPAK_SCAN_SECONDS 秒）時先回傳
+    部分結果（truncated=true），同樣參數再呼叫就接著掃。"""
+    key = _scan_key(root_id, root_path, max_depth, max_items, skip_paths)
+    now = time.monotonic()
+    scan = _scans.get(key)
+    if scan is None or now - scan.updated > SCAN_RESUME_TTL:
+        scan = Scan()
+        scan.folder_paths[root_id] = root_path
+        scan.queue.append((root_id, root_path, 1))
+    scan.calls += 1
+    queue = scan.queue
+    done_before = len(scan.children)
+    deadline = now + SCAN_SECONDS
+    scan.truncated = False
     while queue:
-        if len(scan.children) >= MAX_FOLDERS_PER_SCAN:
+        scanned_now = len(scan.children) - done_before
+        if scanned_now >= MAX_FOLDERS_PER_SCAN or (scanned_now and time.monotonic() > deadline):
             scan.truncated = True
+            break
+        if len(scan.children) >= MAX_TOTAL_FOLDERS:
+            scan.truncated = True
+            queue.clear()  # 總量上限：不再續掃
             break
         fid, fpath, depth = queue.popleft()
         kids = await _list_all(client, fid)
@@ -664,9 +706,15 @@ async def _walk(
                     queue.append((f.get("id"), p, depth + 1))
         if len(scan.entries) >= max_items:
             scan.truncated = bool(queue) or len(scan.entries) > max_items
+            queue.clear()
             break
         if queue and THROTTLE:
             await asyncio.sleep(THROTTLE)
+    scan.updated = time.monotonic()
+    if scan.truncated and queue:
+        _scans[key] = scan
+    else:
+        _scans.pop(key, None)
     return scan
 
 
@@ -957,47 +1005,69 @@ async def pikpak_find_duplicates(
     min_size_mb: float = 0,
     max_groups: int = 50,
 ) -> dict[str, Any]:
-    """找重複的檔案。每組會標出建議保留的那一份（最早上傳的），其他是可刪除的候選。
+    """找重複的檔案和整個重複的資料夾。每組標出建議保留的一份，其他是可刪除的候選。
     這個工具只找、不刪；要刪請先給使用者看清單並取得同意，再用 pikpak_trash。
 
-    by: content（用檔案雜湊比對，最準）、name_and_size（同名且同大小）、name（只看檔名）。
+    保留規則：保留最早上傳的那份；幾份是同一批上傳（時間相差幾秒內）時，改保留名稱沒有
+    「(1)」「copy」「副本」這類標記、路徑最短的那份。
+    整個資料夾內容完全相同時，列在 duplicate_folders（刪資料夾就好），裡面的檔案不再重複列在 groups。
+
+    by: content（雜湊＋大小都相同，最準）、name_and_size（同名且同大小）、name（只看檔名，不判斷資料夾）。
     min_size_mb: 忽略小於這個大小的檔案。
-    max_groups: 最多列幾組（依可省下的空間排序）。
+    max_groups: 最多列幾組檔案（依可省下的空間排序）。
+    大的雲端會分批掃描：結果 truncated=true 時，用同樣參數再呼叫一次接著掃。
     """
     client = await get_client()
     start = _normalize(path) if path.startswith("/") else "/"
     scan = await _walk(client, await resolve(client, path), start, _clamp(max_depth, 1, 8))
     min_bytes = int(min_size_mb * 1024 * 1024)
-    groups: dict[Any, list[tuple[dict[str, Any], str]]] = defaultdict(list)
     no_hash = 0
+    file_key: dict[str, Any] = {}  # 檔案 id → 比對用的 key
     for f, p in scan.files:
-        if _size(f) < min_bytes:
-            continue
         if by == "content":
             h = f.get("hash")
             if not h:
                 no_hash += 1
                 continue
-            key: Any = ("h", h)
+            file_key[f.get("id") or p] = ("h", h.upper(), _size(f))
         elif by == "name_and_size":
-            key = ((f.get("name") or "").lower(), _size(f))
+            file_key[f.get("id") or p] = ((f.get("name") or "").lower(), _size(f))
         else:
-            key = (f.get("name") or "").lower()
-        groups[key].append((f, p))
+            file_key[f.get("id") or p] = (f.get("name") or "").lower()
+
+    # ---- 整個資料夾重複 ----
+    folder_out: list[dict[str, Any]] = []
+    removed_folders: list[str] = []
+    if by != "name" and not scan.truncated:
+        folder_out, removed_folders = _duplicate_folders(scan, file_key, min_bytes)
+
+    def under_removed(p: str) -> bool:
+        return any(p.startswith(r + "/") for r in removed_folders)
+
+    # ---- 單一檔案重複 ----
+    groups: dict[Any, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+    for f, p in scan.files:
+        k = file_key.get(f.get("id") or p)
+        if k is None or _size(f) < min_bytes:
+            continue
+        groups[k].append((f, p))
 
     out = []
     wasted_total = 0
     for members in groups.values():
         if len(members) < 2:
             continue
-        members.sort(key=lambda x: (x[0].get("created_time") or "", len(x[1])))
-        keep, dupes = members[0], members[1:]
+        # 已經被「整個資料夾重複」涵蓋的：刪掉的資料夾裡那份不用再列
+        rest = [m for m in members if not under_removed(m[1])]
+        if len(rest) < 2:
+            continue
+        keep, dupes = _pick_keep(rest, lambda m: (m[0].get("created_time"), m[1]))
         wasted = sum(_size(f) for f, _ in dupes)
         wasted_total += wasted
         out.append(
             {
                 "name": keep[0].get("name"),
-                "copies": len(members),
+                "copies": len(rest),
                 "each_size": _human_size(_size(keep[0])),
                 "reclaimable": _human_size(wasted),
                 "_wasted": wasted,
@@ -1008,18 +1078,147 @@ async def pikpak_find_duplicates(
     out.sort(key=lambda g: -g["_wasted"])
     for g in out:
         del g["_wasted"]
+    folder_wasted = sum(g["_wasted"] for g in folder_out)
+    for g in folder_out:
+        del g["_wasted"]
     cap = _clamp(max_groups, 1, 500)
     result = {
         "method": by,
+        "match_rule": {"content": "雜湊與大小都相同", "name_and_size": "檔名與大小都相同", "name": "檔名相同"}[by],
+        "total_reclaimable": _human_size(wasted_total + folder_wasted),
+        "duplicate_folders_found": len(folder_out),
+        "folders_reclaimable": _human_size(folder_wasted),
+        "duplicate_folders": folder_out[:100],
         "groups_found": len(out),
-        "total_reclaimable": _human_size(wasted_total),
+        "files_reclaimable": _human_size(wasted_total),
         "groups": out[:cap],
-        "duplicate_ids_shown": [d["id"] for g in out[:cap] for d in g["duplicates"]],
+        "duplicate_ids_shown": [d["id"] for g in folder_out[:100] for d in g["duplicates"]]
+        + [d["id"] for g in out[:cap] for d in g["duplicates"]],
         **scan.meta(),
     }
+    if scan.truncated:
+        result["note"] = "掃描還沒完成，整個資料夾重複要等全部掃完才會判斷；目前的檔案結果也只涵蓋已掃描的部分。"
     if by == "content" and no_hash:
         result["files_without_hash"] = no_hash
     return result
+
+
+_COPY_MARK = re.compile(
+    r"(\s*[\(（]\d{1,3}[\)）]$|[\s_\-]+copy(\s*\d+)?$|\s*副本(\s*\d+)?$|\s*-\s*コピー(\s*\(\d+\))?$|\s*复制$|\s*複製$)",
+    re.I,
+)
+SAME_BATCH_SECONDS = 5
+
+
+def _copy_marks(path: str) -> int:
+    """路徑裡有幾層名稱帶「(1)」「copy」「副本」這類複製標記（不看副檔名）。"""
+    n = 0
+    for part in path.strip("/").split("/"):
+        stem = _split_ext(part)[0]
+        if _COPY_MARK.search(stem):
+            n += 1
+    return n
+
+
+def _ts(s: str | None) -> float:
+    if not s:
+        return float("inf")
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return float("inf")
+
+
+def _pick_keep(members: list[Any], info) -> tuple[Any, list[Any]]:
+    """保留最早上傳的；跟最早那份同一批（相差 SAME_BATCH_SECONDS 秒內）的，比名稱：
+    複製標記少的優先，再來路徑短的。info(m) 回傳 (created_time, path)。"""
+    earliest = min(_ts(info(m)[0]) for m in members)
+    batch = [m for m in members if _ts(info(m)[0]) - earliest <= SAME_BATCH_SECONDS]
+    keep = min(batch, key=lambda m: (_copy_marks(info(m)[1]), len(info(m)[1]), _ts(info(m)[0]), info(m)[1]))
+    return keep, [m for m in members if m is not keep]
+
+
+def _duplicate_folders(scan: Scan, file_key: dict[str, Any], min_bytes: int) -> tuple[list[dict[str, Any]], list[str]]:
+    """找內容完全相同的資料夾（整棵子樹裡每個檔案的比對 key 都一樣，名稱可以不同）。
+    只報最上層的那組，也排除「資料夾和它唯一的子資料夾」這種包含關係。"""
+    folders = {f.get("id"): (f, p) for f, p in scan.folders}
+    sig: dict[str, Any] = {}
+    stats: dict[str, tuple[int, int]] = {}
+
+    def compute(fid: str) -> Any:
+        if fid in sig:
+            return sig[fid]
+        kids = scan.children.get(fid)
+        if kids is None:  # 沒掃到（超過深度）→ 不確定，不判斷
+            sig[fid] = None
+            return None
+        keys: list[Any] = []
+        n = size = 0
+        for k in kids:
+            if _is_folder(k):
+                s = compute(k.get("id"))
+                if s is None:
+                    sig[fid] = None
+                    return None
+                keys.extend(s)
+                n += stats[k.get("id")][0]
+                size += stats[k.get("id")][1]
+            else:
+                key = file_key.get(k.get("id") or "")
+                if key is None:  # 沒有雜湊的檔案 → 無法確認，不判斷
+                    sig[fid] = None
+                    return None
+                keys.append(key)
+                n += 1
+                size += _size(k)
+        sig[fid] = tuple(sorted(keys, key=repr))
+        stats[fid] = (n, size)
+        return sig[fid]
+
+    by_sig: dict[Any, list[str]] = defaultdict(list)
+    for fid in folders:
+        s = compute(fid)
+        if s and stats[fid][1] >= max(min_bytes, 1):
+            by_sig[s].append(fid)
+
+    def is_ancestor(a: str, b: str) -> bool:
+        return b.startswith(a.rstrip("/") + "/")
+
+    raw_groups = []
+    for fids in by_sig.values():
+        if len(fids) < 2:
+            continue
+        # 去掉包含關係：只留彼此不互相包含的資料夾（保留路徑較深的那個，等於只算真正的副本）
+        paths = sorted((folders[i][1], i) for i in fids)
+        kept: list[tuple[str, str]] = []
+        for p, i in paths:
+            kept = [(kp, ki) for kp, ki in kept if not is_ancestor(kp, p)]
+            if not any(is_ancestor(kp, p) or is_ancestor(p, kp) for kp, _ in kept):
+                kept.append((p, i))
+        if len(kept) >= 2:
+            raw_groups.append([i for _, i in kept])
+
+    # 大的先處理（上層資料夾一定比子資料夾大）；已經決定要刪的資料夾裡面的成員不再算
+    raw_groups.sort(key=lambda g: (-stats[g[0]][1], min(folders[i][1].count("/") for i in g)))
+    out, removed = [], []
+    for g in raw_groups:
+        members = [folders[i] for i in g if not any(is_ancestor(r, folders[i][1]) for r in removed)]
+        if len(members) < 2:
+            continue
+        keep, dupes = _pick_keep(members, lambda m: (m[0].get("created_time"), m[1]))
+        n, size = stats[keep[0].get("id")]
+        wasted = size * len(dupes)
+        removed.extend(p for _, p in dupes)
+        out.append({
+            "keep": {"path": keep[1], "id": keep[0].get("id"), "created": keep[0].get("created_time")},
+            "duplicates": [{"path": p, "id": f.get("id"), "created": f.get("created_time")} for f, p in dupes],
+            "files_each": n,
+            "size_each": _human_size(size),
+            "reclaimable": _human_size(wasted),
+            "_wasted": wasted,
+        })
+    out.sort(key=lambda g: -g["_wasted"])
+    return out, removed
 
 
 def _empty_folders(scan: Scan) -> list[tuple[dict[str, Any], str]]:
