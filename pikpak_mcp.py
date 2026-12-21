@@ -43,7 +43,7 @@ from mcp.types import ToolAnnotations
 from pikpakapi import PikPakApi
 from pikpakapi.PikpakException import PikpakException
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 # stdio 傳輸用 stdout 交換訊息，日誌一律寫到 stderr
 logging.basicConfig(stream=sys.stderr, level=os.environ.get("PIKPAK_LOG_LEVEL", "WARNING"))
@@ -265,6 +265,8 @@ def _dav_settings() -> tuple[str, str, str] | None:
     url = os.environ.get("PIKPAK_WEBDAV_URL", "").strip()
     user = (os.environ.get("PIKPAK_WEBDAV_USERNAME") or os.environ.get("PIKPAK_USERNAME") or "").strip()
     pw = os.environ.get("PIKPAK_WEBDAV_PASSWORD", "")
+    if url and "://" not in url:
+        url = "https://" + url  # App 上常只顯示 dav.xxx.com
     if url and user and pw:
         return url.rstrip("/"), user, pw
     return None

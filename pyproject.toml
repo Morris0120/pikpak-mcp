@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pikpak-mcp"
-version = "1.2.0"
+version = "1.2.1"
 description = "MCP server for PikPak cloud drive: browse, search, offline download and organize your files from Claude"
 readme = "README.md"
 requires-python = ">=3.10"

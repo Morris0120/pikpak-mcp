@@ -162,3 +162,10 @@ def test_stream_folder_and_playlist(dav, tmp_path):
     assert "https://u:s3cret@dav.example.com/dav/" in text and "s3cret" not in str(r)
     with pytest.raises(ToolError, match="沒有影片"):
         run(m.pikpak_stream("/空的"))
+
+
+def test_url_without_scheme_gets_https(monkeypatch):
+    monkeypatch.setenv("PIKPAK_WEBDAV_URL", "dav.example.com")
+    monkeypatch.setenv("PIKPAK_WEBDAV_USERNAME", "u")
+    monkeypatch.setenv("PIKPAK_WEBDAV_PASSWORD", "p")
+    assert m._dav_settings()[0] == "https://dav.example.com"
